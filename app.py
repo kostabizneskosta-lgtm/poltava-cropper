@@ -31,12 +31,11 @@ def fetch_image(url: str) -> Image.Image:
     return Image.open(BytesIO(resp.content)).convert("RGB")
 
 
-def center_circle_crop(cell: Image.Image, pad_ratio: float = 0.06) -> Image.Image:
+def center_circle_crop(cell: Image.Image, pad_ratio: float = 0.10) -> Image.Image:
     """Знаходить центр кольорового кола всередині клітинки й повертає рівний квадрат."""
     w, h = cell.size
     rgb = cell.load()
 
-    # Пікселі, які не є чистим білим фоном (сегменти кола + цифри)
     xs = []
     ys = []
     step = 2
@@ -53,7 +52,6 @@ def center_circle_crop(cell: Image.Image, pad_ratio: float = 0.06) -> Image.Imag
     cx = sum(xs) / len(xs)
     cy = sum(ys) / len(ys)
 
-    # Радіус за 95-м персентилем відстаней від центру (відсікає випадковий шум/легенду)
     dists = sorted(((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 for x, y in zip(xs, ys))
     radius = dists[int(len(dists) * 0.95)]
     half = radius * (1.0 + pad_ratio)
@@ -100,14 +98,13 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     cell_w = (right - left) / 3.0
     cell_h = (bottom - top) / 4.0
 
-    # Трохи розширюємо вікно пошуку, щоб центр кола не обрізався до автоцентрування
     x1 = int(max(0, left + col * cell_w - cell_w * 0.05))
     y1 = int(max(0, top + row * cell_h - cell_h * 0.08))
     x2 = int(min(w, left + (col + 1) * cell_w + cell_w * 0.05))
-    y2 = int(min(h, top + (row + 1) * cell_h + cell_h * 0.04))
+    y2 = int(min(h, top + (row + 1) * cell_h + cell_h * 0.08))
 
     cell = img.crop((x1, y1, x2, y2))
-    cropped = center_circle_crop(cell, pad_ratio=0.05)
+    cropped = center_circle_crop(cell, pad_ratio=0.10)
 
     out = BytesIO()
     cropped.save(out, format="JPEG", quality=95, optimize=True)
