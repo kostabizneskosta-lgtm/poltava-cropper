@@ -25,9 +25,9 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = Image.open(BytesIO(resp.content)).convert("RGB")
     w, h = img.size
 
-    # Межі сітки 4x3 без нижньої легенди
-    left = w * 0.03
-    right = w * 0.97
+    # Зсунуті межі сітки 4x3 без нижньої легенди та білих країв
+    left = w * 0.02
+    right = w * 0.98
     top = 0.0
     bottom = h * 0.915
 
@@ -35,18 +35,32 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     cell_w = (right - left) / 3.0
     cell_h = (bottom - top) / 4.0
 
-    pad_x = cell_w * 0.03
-    pad_y_top = cell_h * 0.08 if row > 0 else 0.0
-    pad_y_bot = cell_h * 0.04
+    # Зсув вліво/вгору + запас знизу, щоб увійшли 0/12, -1 не чіпляло і 19 не різалось
+    shift_x = -cell_w * 0.03
+    pad_x = cell_w * 0.02
+    pad_y_top = cell_h * 0.14 if row > 0 else 0.0
+    pad_y_bot = cell_h * 0.10
 
-    box = (
-        int(max(0, left + col * cell_w + pad_x)),
-        int(max(0, top + row * cell_h - pad_y_top)),
-        int(min(w, left + (col + 1) * cell_w - pad_x)),
-        int(min(h, top + (row + 1) * cell_h + pad_y_bot)),
-    )
+    x1 = int(max(0, left + col * cell_w + shift_x + pad_x))
+    y1 = int(max(0, top + row * cell_h - pad_y_top))
+    x2 = int(min(w, left + (col + 1) * cell_w + shift_x - pad_x))
+    y2 = int(min(h, top + (row + 1) * cell_h + pad_y_bot))
 
-    cropped = img.crop(box)
+    cropped = img.crop((x1, y1, x2, y2))
+
+    # Прибираємо суцільні білі поля з країв, якщо вони потрапили в кадр
+    gray = cropped.convert("L")
+    mask = gray.point(lambda p: 255 if p < 248 else 0)
+    bbox = mask.getbbox()
+    if bbox:
+        bx1, by1, bx2, by2 = bbox
+        margin = 8
+        cropped = cropped.crop((
+            max(0, bx1 - margin),
+            max(0, by1 - margin),
+            min(cropped.width, bx2 + margin),
+            min(cropped.height, by2 + margin),
+        ))
 
     out = BytesIO()
     cropped.save(out, format="JPEG", quality=95)
