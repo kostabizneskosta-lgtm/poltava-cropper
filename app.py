@@ -1,7 +1,7 @@
 from io import BytesIO
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import Response
-from PIL import Image, ImageOps
+from PIL import Image
 import requests
 
 app = FastAPI()
@@ -25,10 +25,10 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = Image.open(BytesIO(resp.content)).convert("RGB")
     w, h = img.size
 
-    # Межі сітки 4x3 без білих полів і нижньої легенди (підлаштовується під стандартний колаж)
+    # Межі сітки 4x3 без білих полів і нижньої легенди
     left = w * 0.045
     right = w * 0.955
-    top = h * 0.015
+    top = h * 0.010
     bottom = h * 0.905
 
     grid_w = right - left
@@ -38,9 +38,9 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     cell_w = grid_w / 3.0
     cell_h = grid_h / 4.0
 
-    # Невеликий паддинг усередині комірки, щоб не чіпляти сусідні кола й цифри
-    pad_x = cell_w * 0.06
-    pad_y = cell_h * 0.05
+    # Злегка ширший вертикальний захват, щоб не різати 0 зверху й 19 знизу
+    pad_x = cell_w * 0.05
+    pad_y = cell_h * 0.02
 
     box = (
         int(max(0, left + col * cell_w + pad_x)),
@@ -50,9 +50,11 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     )
 
     cropped = img.crop(box)
-    # Додаємо тонку білу рамку, щоб Telegram не різав краї при прев'ю
-    framed = ImageOps.expand(cropped, border=12, fill=(255, 255, 255))
+    # Квадратне полотно без розтягування в Telegram
+    side = max(cropped.width, cropped.height)
+    canvas = Image.new("RGB", (side, side), (255, 255, 255))
+    canvas.paste(cropped, ((side - cropped.width) // 2, (side - cropped.height) // 2))
 
     out = BytesIO()
-    framed.save(out, format="JPEG", quality=94)
+    canvas.save(out, format="JPEG", quality=94)
     return Response(content=out.getvalue(), media_type="image/jpeg")
