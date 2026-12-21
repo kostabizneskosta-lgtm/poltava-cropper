@@ -38,8 +38,8 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
 
     shift_x = 0.0
     pad_x = 0.0
-    pad_y_top = cell_h * 0.06 if row > 0 else 0.0
-    pad_y_bot = -cell_h * 0.06
+    pad_y_top = cell_h * 0.08 if row > 0 else 0.0
+    pad_y_bot = -cell_h * 0.14
 
     x1 = int(max(0, left + col * cell_w + shift_x + pad_x))
     y1 = int(max(0, top + row * cell_h + pad_y_top))
