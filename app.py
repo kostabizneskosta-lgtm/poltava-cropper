@@ -1,24 +1,121 @@
+"""
+poltava-cropper — автообрізка кіл графіків відключень (Полтава) для Telegram-бота.
+
+Endpoints:
+  GET/HEAD /health
+  GET /crop?url=...&queue=3.2&debug=0&pad=0.06&size=0&v=<CROP_VERSION>
+  GET /layout?url=...            — JSON з координатами знайдених кіл (для діагностики)
+
+Алгоритм:
+  1. Маска «чорнила» (не-білі або насичені пікселі) на зменшеній копії.
+  2. Морфологічне закриття + пошук зв'язних компонент -> великі, майже квадратні
+     за bbox компоненти = кола. Очікуємо 12 шт., розкладаємо 4 ряди x 3 колонки.
+     Якщо не вийшло — fallback на фіксовану сітку GRID_BOX (з пошуком кола в комірці).
+  3. Межі: header_bottom (над верхнім рядом) і legend_top / max_y (під нижнім рядом,
+     де легенда й таймкод «16:50 · №9»).
+  4. Для цільового кола: «своя» зона = диск радіуса r*REACH ∩ комірка Вороного
+     (ближче до свого центру, ніж до будь-якого сусіднього) ∩ [header_bottom, max_y).
+     Дрібний шум і шматки чужого вмісту, що торкаються межі зони, відкидаються.
+  5. Квадрат 1:1, центр = центр кола, білий фон, запас pad*r. Кільце ніколи не обрізається.
+"""
+
+import math
+import os
+import threading
+import time
+from collections import OrderedDict
 from io import BytesIO
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import Response
-from PIL import Image, ImageOps
+from urllib.parse import urlparse
+
+import numpy as np
 import requests
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse, Response
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-app = FastAPI()
+app = FastAPI(title="poltava-cropper")
 
-QUEUE_POS = {
-    "1.1": (0, 0), "1.2": (0, 1), "2.1": (0, 2),
-    "2.2": (1, 0), "3.1": (1, 1), "3.2": (1, 2),
-    "4.1": (2, 0), "4.2": (2, 1), "5.1": (2, 2),
-    "5.2": (3, 0), "6.1": (3, 1), "6.2": (3, 2),
-}
+# ---------------------------------------------------------------------------
+# Налаштування
+# ---------------------------------------------------------------------------
 
+QUEUES = ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2",
+          "4.1", "4.2", "5.1", "5.2", "6.1", "6.2"]
+
+ROWS, COLS = 4, 3
+
+QUEUE_POS = {q: (i // COLS, i % COLS) for i, q in enumerate(QUEUES)}
+
+# Fallback-сітка (частки ширини/висоти зображення): left, top, right, bottom
 GRID_BOX = (0.012, 0.000, 0.988, 0.920)
+
+DETECT_MAX_SIDE = 520        # розмір копії для пошуку кіл
+INK_MIN = 226                # піксель «темний», якщо min(R,G,B) < INK_MIN
+INK_SAT = 32                 # або якщо max-min > INK_SAT (кольорові світлі сектори)
+REACH = 1.30                 # максимальний радіус «своєї» зони, у радіусах кола
+CORE = 1.03                  # диск кільця, який копіюється без жодної фільтрації
+DEFAULT_PAD = 0.06           # запас навколо вмісту, у радіусах кола
+MIN_OUT_SIDE = 720           # якщо size=0: дрібніші результати підтягуємо до цього
+MAX_OUT_SIDE = 1280
+MAX_DOWNLOAD = 15 * 1024 * 1024
+
+ALLOWED_HOSTS = [h.strip().lower() for h in os.getenv(
+    "ALLOWED_HOSTS", "telesco.pe,t.me,telegram.org,telegram-cdn.org,cdn-telegram.org"
+).split(",") if h.strip()]
+
+CACHE_TTL = 600
+CACHE_MAX = 16
+
+_cache_lock = threading.Lock()
+_img_cache: "OrderedDict[str, tuple[float, Image.Image]]" = OrderedDict()
+_layout_cache: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
+
+
+def log(tag: str, msg: str) -> None:
+    print(f"[{tag}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Кеш і завантаження
+# ---------------------------------------------------------------------------
+
+def _cache_get(cache: OrderedDict, key: str):
+    with _cache_lock:
+        item = cache.get(key)
+        if not item:
+            return None
+        ts, value = item
+        if time.time() - ts > CACHE_TTL:
+            cache.pop(key, None)
+            return None
+        cache.move_to_end(key)
+        return value
+
+
+def _cache_put(cache: OrderedDict, key: str, value) -> None:
+    with _cache_lock:
+        cache[key] = (time.time(), value)
+        cache.move_to_end(key)
+        while len(cache) > CACHE_MAX:
+            cache.popitem(last=False)
+
+
+def _host_allowed(url: str) -> bool:
+    if "*" in ALLOWED_HOSTS:
+        return True
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS)
 
 
 def fetch_image(url: str) -> Image.Image:
     if not url.startswith(("https://", "http://")):
         raise HTTPException(status_code=400, detail="Invalid URL")
+    if not _host_allowed(url):
+        raise HTTPException(status_code=400, detail="Host not allowed")
+
+    cached = _cache_get(_img_cache, url)
+    if cached is not None:
+        return cached
 
     try:
         resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
@@ -27,89 +124,589 @@ def fetch_image(url: str) -> Image.Image:
 
     if resp.status_code != 200:
         raise HTTPException(status_code=502, detail=f"Upstream HTTP {resp.status_code}")
+    if len(resp.content) > MAX_DOWNLOAD:
+        raise HTTPException(status_code=413, detail="Image too large")
 
-    return Image.open(BytesIO(resp.content)).convert("RGB")
+    try:
+        img = Image.open(BytesIO(resp.content))
+        img = ImageOps.exif_transpose(img)
+        img = flatten_rgb(img)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail=f"Bad image: {exc}") from exc
 
-
-def center_circle_crop(cell: Image.Image, pad_ratio: float = 0.05) -> Image.Image:
-    w, h = cell.size
-    rgb = cell.load()
-
-    # Відсікаємо нижню смугу з легендою/таймкодом (16:50 · №9)
-    max_y = int(h * 0.92) if h > 120 else h
-
-    xs = []
-    ys = []
-    step = 2
-    for y in range(0, max_y, step):
-        for x in range(0, w, step):
-            r, g, b = rgb[x, y]
-            if r < 235 or g < 235 or b < 235:
-                xs.append(x)
-                ys.append(y)
-
-    if len(xs) < 50:
-        return cell.crop((0, 0, w, max_y))
-
-    cx = sum(xs) / len(xs)
-    cy = sum(ys) / len(ys)
-
-    dists = sorted(((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 for x, y in zip(xs, ys))
-    radius = dists[int(len(dists) * 0.92)]
-    half = radius * (1.0 + pad_ratio)
-
-    x1 = int(round(cx - half))
-    y1 = int(round(cy - half))
-    x2 = int(round(cx + half))
-    y2 = int(round(cy + half))
-
-    side = max(x2 - x1, y2 - y1, 64)
-    canvas = Image.new("RGB", (side, side), (255, 255, 255))
-
-    src_x1 = max(0, x1)
-    src_y1 = max(0, y1)
-    src_x2 = min(w, x2)
-    src_y2 = min(max_y, y2)
-
-    if src_x2 > src_x1 and src_y2 > src_y1:
-        part = cell.crop((src_x1, src_y1, src_x2, src_y2))
-        canvas.paste(part, (src_x1 - x1, src_y1 - y1))
-
-    return ImageOps.pad(canvas, (side, side), color=(255, 255, 255))
+    _cache_put(_img_cache, url, img)
+    return img
 
 
-@app.get("/health")
+def flatten_rgb(img: Image.Image) -> Image.Image:
+    """RGB на білому фоні (прозорість -> білий)."""
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    return img.convert("RGB")
+
+
+# ---------------------------------------------------------------------------
+# Маски та компоненти
+# ---------------------------------------------------------------------------
+
+def ink_mask(arr: np.ndarray) -> np.ndarray:
+    mn = arr.min(axis=2).astype(np.int16)
+    mx = arr.max(axis=2).astype(np.int16)
+    return (mn < INK_MIN) | ((mx - mn) > INK_SAT)
+
+
+def _morph(mask: np.ndarray, flt) -> np.ndarray:
+    im = Image.fromarray((mask.astype(np.uint8) * 255), mode="L").filter(flt)
+    return np.asarray(im) > 127
+
+
+def dilate(mask: np.ndarray, k: int) -> np.ndarray:
+    return _morph(mask, ImageFilter.MaxFilter(k))
+
+
+def erode(mask: np.ndarray, k: int) -> np.ndarray:
+    return _morph(mask, ImageFilter.MinFilter(k))
+
+
+def label_components(mask: np.ndarray, keep_pixels_min: int = 0):
+    """
+    4-зв'язні компоненти. Повертає (labels HxW int32, список компонент).
+    Компонента: dict(id, count, x0, y0, x1, y1, xs?, ys?).
+    """
+    h, w = mask.shape
+    n = h * w
+    flat = mask.ravel().tolist()
+    lab = [0] * n
+    comps = []
+    cur = 0
+    for start in np.flatnonzero(mask.ravel()).tolist():
+        if lab[start]:
+            continue
+        cur += 1
+        lab[start] = cur
+        stack = [start]
+        pts = []
+        while stack:
+            p = stack.pop()
+            pts.append(p)
+            x = p % w
+            if x > 0:
+                q = p - 1
+                if flat[q] and not lab[q]:
+                    lab[q] = cur
+                    stack.append(q)
+            if x < w - 1:
+                q = p + 1
+                if flat[q] and not lab[q]:
+                    lab[q] = cur
+                    stack.append(q)
+            if p >= w:
+                q = p - w
+                if flat[q] and not lab[q]:
+                    lab[q] = cur
+                    stack.append(q)
+            q = p + w
+            if q < n and flat[q] and not lab[q]:
+                lab[q] = cur
+                stack.append(q)
+        arr = np.fromiter(pts, dtype=np.int64, count=len(pts))
+        ys = arr // w
+        xs = arr % w
+        comp = {
+            "id": cur,
+            "count": len(pts),
+            "x0": int(xs.min()), "x1": int(xs.max()),
+            "y0": int(ys.min()), "y1": int(ys.max()),
+        }
+        if len(pts) >= keep_pixels_min:
+            comp["xs"] = xs
+            comp["ys"] = ys
+        comps.append(comp)
+    labels = np.asarray(lab, dtype=np.int32).reshape(h, w)
+    return labels, comps
+
+
+# ---------------------------------------------------------------------------
+# Пошук кіл
+# ---------------------------------------------------------------------------
+
+def _robust_circle(comp) -> tuple:
+    """Центр і радіус за перцентилями координат (підписи-«вуса» не зсувають центр)."""
+    xs, ys = comp["xs"], comp["ys"]
+    x_lo, x_hi = np.percentile(xs, [0.4, 99.6])
+    y_lo, y_hi = np.percentile(ys, [0.4, 99.6])
+    cx = (x_lo + x_hi) / 2.0
+    cy = (y_lo + y_hi) / 2.0
+    r = ((x_hi - x_lo) + (y_hi - y_lo)) / 4.0 + 0.5
+    return float(cx), float(cy), float(r)
+
+
+def _arrange_grid(cands):
+    """12 кандидатів -> {queue: cand} або None, якщо не схоже на сітку 4x3."""
+    if len(cands) != ROWS * COLS:
+        return None
+    r_mean = float(np.mean([c["r"] for c in cands]))
+    by_y = sorted(cands, key=lambda c: c["cy"])
+    rows = [sorted(by_y[i * COLS:(i + 1) * COLS], key=lambda c: c["cx"]) for i in range(ROWS)]
+
+    row_means = []
+    for row in rows:
+        ys = [c["cy"] for c in row]
+        if max(ys) - min(ys) > 0.6 * r_mean:
+            return None
+        row_means.append(sum(ys) / len(ys))
+    for a, b in zip(row_means, row_means[1:]):
+        if b - a < 1.2 * r_mean:
+            return None
+    for col in range(COLS):
+        xs = [rows[r][col]["cx"] for r in range(ROWS)]
+        if max(xs) - min(xs) > 0.6 * r_mean:
+            return None
+
+    out = {}
+    for ri, row in enumerate(rows):
+        for ci, c in enumerate(row):
+            out[QUEUES[ri * COLS + ci]] = c
+    return out
+
+
+def _fallback_grid(W, H, cands, scale):
+    """Фіксована сітка + пошук найбільшого кола всередині кожної комірки."""
+    gx1, gy1, gx2, gy2 = GRID_BOX
+    left, right = W * gx1, W * gx2
+    top, bottom = H * gy1, H * gy2
+    cw = (right - left) / COLS
+    ch = (bottom - top) / ROWS
+    out = {}
+    for q in QUEUES:
+        row, col = QUEUE_POS[q]
+        x0, x1 = left + col * cw, left + (col + 1) * cw
+        y0, y1 = top + row * ch, top + (row + 1) * ch
+        best = None
+        for c in cands:
+            if x0 <= c["cx"] < x1 and y0 <= c["cy"] < y1 and c["r"] >= 0.18 * min(cw, ch):
+                if best is None or c["count"] > best["count"]:
+                    best = c
+        if best is not None:
+            out[q] = dict(best, method="cell")
+        else:
+            out[q] = {"cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
+                      "r": 0.40 * min(cw, ch), "method": "geom"}
+    return out
+
+
+def _find_gap(profile: np.ndarray, start: int, direction: int, gap_min: int) -> int:
+    """
+    Від start іде в напрямку direction (+1 вниз / -1 вгору) і шукає першу смугу
+    порожніх рядків довжиною >= gap_min. Повертає індекс першого порожнього рядка
+    цієї смуги (межу «свого» вмісту) або край зображення.
+    """
+    n = len(profile)
+    y = start
+    run_start = None
+    run = 0
+    while 0 <= y < n:
+        if profile[y] == 0:
+            if run == 0:
+                run_start = y
+            run += 1
+            if run >= gap_min:
+                return run_start
+        else:
+            run = 0
+        y += direction
+    return n if direction > 0 else -1
+
+
+def _circle_candidates(mask, sw, sh, scale, grow=0):
+    _, comps = label_components(mask, keep_pixels_min=120)
+    min_side = 0.06 * min(sw, sh)
+    cands = []
+    for c in comps:
+        bw = c["x1"] - c["x0"] + 1 + 2 * grow
+        bh = c["y1"] - c["y0"] + 1 + 2 * grow
+        if "xs" not in c or bw < min_side or bh < min_side:
+            continue
+        aspect = bw / float(bh)
+        if not (0.72 <= aspect <= 1.38):
+            continue
+        if c["count"] < 0.12 * bw * bh:
+            continue
+        cx, cy, r = _robust_circle(c)
+        r += grow
+        cands.append({
+            "cx": (cx + 0.5) / scale - 0.5,
+            "cy": (cy + 0.5) / scale - 0.5,
+            "r": r / scale,
+            "count": c["count"],
+        })
+    cands.sort(key=lambda c: c["r"], reverse=True)
+    return cands
+
+
+def _pick_twelve(cands):
+    n = ROWS * COLS
+    if len(cands) < n:
+        return cands
+    ref = float(np.median([c["r"] for c in cands[:n]]))
+    return [c for c in cands if 0.72 * ref <= c["r"] <= 1.35 * ref][:n]
+
+
+def detect_layout(img: Image.Image) -> dict:
+    W, H = img.size
+    scale = min(1.0, DETECT_MAX_SIDE / float(max(W, H)))
+    if scale < 1.0:
+        small = img.resize((max(1, round(W * scale)), max(1, round(H * scale))), Image.BILINEAR)
+    else:
+        small = img
+    sw, sh = small.size
+    arr = np.asarray(small)
+    ink = ink_mask(arr)
+
+    # Відкриття прибирає тонкий текст (підписи годин, легенда), залишаючи товсті
+    # заливки секторів; закриття потім зшиває сектори через білі розділювачі.
+    k = 5 if max(sw, sh) >= 300 else 3
+    solid = dilate(erode(ink, k), k)
+    closed = erode(dilate(solid, k), k)
+
+    # Якщо сусідні кола злиплися через підписи в проміжку, додатково еродуємо:
+    # «містки» тонші за кільце зникають, ядра кіл лишаються. Радіус повертаємо назад.
+    circles = None
+    cands = []
+    cands0 = []
+    extra_used = 0
+    for extra in (0, 5, 9, 13, 17):
+        mask = erode(closed, extra) if extra else closed
+        cands = _circle_candidates(mask, sw, sh, scale, grow=(extra // 2))
+        if extra == 0:
+            cands0 = cands
+        picked = _pick_twelve(cands)
+        circles = _arrange_grid(picked)
+        if circles is not None:
+            extra_used = extra
+            break
+
+    method = "detected" if extra_used == 0 else f"detected_e{extra_used}"
+    if circles is None:
+        method = "fallback"
+        cands = cands0
+        circles = _fallback_grid(W, H, cands, scale)
+    else:
+        circles = {q: dict(c, method=method) for q, c in circles.items()}
+
+    # Межі зверху (заголовок) і знизу (легенда / таймкод)
+    r_mean = float(np.mean([c["r"] for c in circles.values()]))
+    gx0 = min(c["cx"] - c["r"] for c in circles.values())
+    gx1 = max(c["cx"] + c["r"] for c in circles.values())
+    sx0 = max(0, int(math.floor(gx0 * scale)))
+    sx1 = min(sw, int(math.ceil(gx1 * scale)) + 1)
+    profile = (ink[:, sx0:sx1].sum(axis=1) >= 2).astype(np.int32)
+    gap_min = max(3, int(round(0.16 * r_mean * scale)))
+
+    bottom_row = [circles[q] for q in QUEUES[(ROWS - 1) * COLS:]]
+    top_row = [circles[q] for q in QUEUES[:COLS]]
+    ring_bottom = max(c["cy"] + c["r"] for c in bottom_row)
+    ring_top = min(c["cy"] - c["r"] for c in top_row)
+
+    sb = min(sh - 1, int(math.ceil(ring_bottom * scale)) + 1)
+    st = max(0, int(math.floor(ring_top * scale)) - 1)
+    legend_s = _find_gap(profile, sb, +1, gap_min)
+    header_s = _find_gap(profile, st, -1, gap_min)
+
+    # Межу ставимо посередині порожньої смуги, щоб не зачепити край своїх підписів
+    half_gap = gap_min / 2.0
+    legend_top = H if legend_s >= sh else max(ring_bottom + 1, (legend_s + half_gap) / scale)
+    header_bottom = 0.0 if header_s < 0 else min(ring_top - 1, (header_s + 1 - half_gap) / scale)
+
+    layout = {
+        "size": [W, H],
+        "method": method,
+        "candidates": len(cands),
+        "r_mean": round(r_mean, 1),
+        "legend_top": float(legend_top),
+        "header_bottom": float(max(0.0, header_bottom)),
+        "circles": {q: {"cx": float(c["cx"]), "cy": float(c["cy"]), "r": float(c["r"]),
+                        "method": c.get("method", method)} for q, c in circles.items()},
+    }
+    log("CROP_LAYOUT", f"img={W}x{H} method={method} cands={len(cands)} r_mean={r_mean:.1f} "
+                       f"header_bottom={layout['header_bottom']:.0f} legend_top={legend_top:.0f}")
+    return layout
+
+
+def get_layout(url: str, img: Image.Image) -> dict:
+    cached = _cache_get(_layout_cache, url)
+    if cached is not None:
+        return cached
+    layout = detect_layout(img)
+    _cache_put(_layout_cache, url, layout)
+    return layout
+
+
+# ---------------------------------------------------------------------------
+# Обрізка одного кола
+# ---------------------------------------------------------------------------
+
+def center_circle_crop(img: Image.Image, layout: dict, queue: str,
+                       pad_ratio: float = DEFAULT_PAD, debug: bool = False) -> Image.Image:
+    W, H = img.size
+    c = layout["circles"][queue]
+    cx, cy, r = c["cx"], c["cy"], c["r"]
+    row, col = QUEUE_POS[queue]
+    reach = r * REACH
+    max_y = layout["legend_top"]
+    min_y = layout["header_bottom"]
+
+    log("CROP_CELL", f"queue={queue} row={row} col={col} method={c['method']} "
+                     f"cx={cx:.1f} cy={cy:.1f} r={r:.1f} img={W}x{H}")
+
+    # Вікно навколо кола
+    x0 = max(0, int(math.floor(cx - reach)))
+    y0 = max(0, int(math.floor(cy - reach)))
+    x1 = min(W, int(math.ceil(cx + reach)) + 1)
+    y1 = min(H, int(math.ceil(cy + reach)) + 1)
+    win = np.asarray(img.crop((x0, y0, x1, y1))).copy()
+    hh, ww = win.shape[:2]
+
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    dx = xx - cx
+    dy = yy - cy
+    d2 = dx * dx + dy * dy
+
+    # «Своя» зона: диск REACH ∩ між заголовком і легендою (max_y)
+    own = (d2 <= reach * reach) & (yy < max_y) & (yy >= min_y)
+    core = (d2 <= (r * CORE) ** 2) & own
+    ink = ink_mask(win)
+    own_ink = ink & own
+
+    # Сусіди, чиї підписи можуть потрапити у вікно
+    neighbors = []
+    for q, o in layout["circles"].items():
+        if q == queue:
+            continue
+        dist = math.hypot(o["cx"] - cx, o["cy"] - cy)
+        if dist <= 2.0 * reach + o["r"]:
+            neighbors.append((o["cx"], o["cy"], o["r"], math.atan2(o["cy"] - cy, o["cx"] - cx)))
+
+    # Компоненти на 2x-пулінгу (швидше), щоб відкинути шум і чужі шматки
+    f = 2 if max(hh, ww) > 360 else 1
+    ph, pw = hh // f, ww // f
+    pooled = own_ink[:ph * f, :pw * f].reshape(ph, f, pw, f).any(axis=(1, 3))
+    own_p = own[:ph * f, :pw * f].reshape(ph, f, pw, f).all(axis=(1, 3))
+    core_p = core[:ph * f, :pw * f].reshape(ph, f, pw, f).any(axis=(1, 3))
+    boundary_p = ~erode(own_p, 3)
+
+    labels, comps = label_components(pooled, keep_pixels_min=1)
+    min_area = max(4, int((0.022 * r / f) ** 2))
+    core_hit = np.bincount(labels[core_p].ravel(), minlength=len(comps) + 1)
+    edge_hit = np.bincount(labels[boundary_p].ravel(), minlength=len(comps) + 1)
+
+    # Центроїди компонент у координатах зображення
+    for comp in comps:
+        comp["gx"] = float(comp["xs"].mean()) * f + (f - 1) / 2.0 + x0
+        comp["gy"] = float(comp["ys"].mean()) * f + (f - 1) / 2.0 + y0
+        comp["d"] = math.hypot(comp["gx"] - cx, comp["gy"] - cy)
+        comp["ang"] = math.atan2(comp["gy"] - cy, comp["gx"] - cx)
+
+    def _ang_diff(a, b):
+        return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
+
+    # Радіус кільця підписів (у частках r) — за «безпечними» напрямками без сусідів
+    safe = [c["d"] / r for c in comps
+            if not core_hit[c["id"]] and not edge_hit[c["id"]] and c["count"] >= min_area
+            and r * CORE < c["d"] <= reach
+            and all(_ang_diff(c["ang"], n[3]) > math.radians(30) for n in neighbors)]
+    label_k = float(np.median(safe)) if len(safe) >= 3 else 1.13
+
+    keep_ids = []
+    dropped_px = 0
+    dropped = 0
+    foreign = 0
+    for comp in comps:
+        cid = comp["id"]
+        if core_hit[cid] > 0:
+            keep_ids.append(cid)
+            continue
+        if comp["count"] < min_area or edge_hit[cid] > 0:
+            dropped += 1
+            dropped_px += comp["count"]
+            continue
+        # Чий це підпис: того кола, на чиєму кільці підписів він лежить
+        own_err = abs(comp["d"] / r - label_k)
+        is_foreign = False
+        for ncx, ncy, nr, _ in neighbors:
+            nd = math.hypot(comp["gx"] - ncx, comp["gy"] - ncy)
+            if nd <= nr * CORE:
+                is_foreign = True  # лежить у чужому кільці
+                break
+            if abs(nd / nr - label_k) < own_err * 0.85:
+                is_foreign = True
+                break
+        if is_foreign:
+            foreign += 1
+            dropped += 1
+            dropped_px += comp["count"]
+            continue
+        keep_ids.append(cid)
+
+    keep_p = np.isin(labels, np.asarray(keep_ids, dtype=np.int32)) if keep_ids else np.zeros_like(pooled)
+    keep = np.zeros((hh, ww), dtype=bool)
+    keep[:ph * f, :pw * f] = np.repeat(np.repeat(keep_p, f, axis=0), f, axis=1)
+    keep &= own_ink
+    keep = dilate(keep, 3) & own      # зберігаємо згладжені краї символів
+    keep |= core
+
+    # Розмір квадрата: весь збережений вміст + запас, кільце завжди повністю
+    ys_k, xs_k = np.nonzero(keep & (ink | core))
+    if len(xs_k):
+        need = float(max(np.abs(xs_k + x0 - cx).max(), np.abs(ys_k + y0 - cy).max())) + 1.0
+    else:
+        need = r
+    half = max(need, r * CORE) + r * pad_ratio
+    half = min(half, reach + r * pad_ratio)
+
+    side = int(round(2 * half))
+    ox = int(round(cx - side / 2.0))
+    oy = int(round(cy - side / 2.0))
+
+    clean = np.where(keep[..., None], win, 255).astype(np.uint8)
+    near_white = clean.min(axis=2) >= 244
+    clean[near_white] = 255
+
+    canvas = np.full((side, side, 3), 255, dtype=np.uint8)
+    sx0, sy0 = max(x0, ox), max(y0, oy)
+    sx1, sy1 = min(x1, ox + side), min(y1, oy + side)
+    if sx1 > sx0 and sy1 > sy0:
+        canvas[sy0 - oy:sy1 - oy, sx0 - ox:sx1 - ox] = clean[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+
+    log("CROP_DEBUG", f"queue={queue} max_y={max_y:.0f} min_y={min_y:.0f} r={r:.1f} "
+                      f"half={half:.1f} box=({ox},{oy},{ox + side},{oy + side}) side={side} "
+                      f"kept={len(keep_ids)} dropped={dropped} foreign={foreign} label_k={label_k:.3f} "
+                      f"dropped_px={dropped_px * f * f}")
+
+    if debug:
+        return render_debug(img, layout, queue, (ox, oy, ox + side, oy + side),
+                            (x0, y0), own_ink & ~keep)
+
+    return Image.fromarray(canvas, mode="RGB")
+
+
+def render_debug(img, layout, queue, box, win_origin, removed_mask) -> Image.Image:
+    c = layout["circles"][queue]
+    cx, cy, r = c["cx"], c["cy"], c["r"]
+    W, H = img.size
+    m = r * 1.75
+    vx0, vy0 = max(0, int(cx - m)), max(0, int(cy - m))
+    vx1, vy1 = min(W, int(cx + m)), min(H, int(cy + m))
+    view = img.crop((vx0, vy0, vx1, vy1)).convert("RGBA")
+
+    # Підсвічуємо відкинуті пікселі (чужі/шум) червоним
+    wx0, wy0 = win_origin
+    tint = np.zeros((view.size[1], view.size[0], 4), dtype=np.uint8)
+    ys, xs = np.nonzero(removed_mask)
+    ys = ys + wy0 - vy0
+    xs = xs + wx0 - vx0
+    ok = (ys >= 0) & (ys < tint.shape[0]) & (xs >= 0) & (xs < tint.shape[1])
+    tint[ys[ok], xs[ok]] = (255, 0, 0, 140)
+    view = Image.alpha_composite(view, Image.fromarray(tint, mode="RGBA"))
+
+    d = ImageDraw.Draw(view)
+    lw = max(2, int(r / 90))
+
+    def P(x, y):
+        return (x - vx0, y - vy0)
+
+    # max_y (легенда) — червона, header — помаранчева
+    ly = layout["legend_top"]
+    if vy0 <= ly <= vy1:
+        d.line([P(vx0, ly), P(vx1, ly)], fill=(230, 0, 0, 255), width=lw)
+        d.text(P(vx0 + 4, ly - 14), f"max_y={ly:.0f}", fill=(230, 0, 0, 255))
+    hy = layout["header_bottom"]
+    if vy0 <= hy <= vy1 and hy > 0:
+        d.line([P(vx0, hy), P(vx1, hy)], fill=(255, 140, 0, 255), width=lw)
+        d.text(P(vx0 + 4, hy + 2), f"min_y={hy:.0f}", fill=(255, 140, 0, 255))
+
+    # радіус кільця — зелений, межа зони REACH — сірий
+    d.ellipse([P(cx - r, cy - r), P(cx + r, cy + r)], outline=(0, 170, 0, 255), width=lw)
+    rr = r * REACH
+    d.ellipse([P(cx - rr, cy - rr), P(cx + rr, cy + rr)], outline=(140, 140, 140, 255), width=1)
+    d.line([P(cx, cy), P(cx + r, cy)], fill=(0, 170, 0, 255), width=lw)
+    d.text(P(cx + r * 0.3, cy + 4), f"r={r:.0f}", fill=(0, 120, 0, 255))
+
+    # бокс — синій, центр — пурпуровий хрест
+    bx0, by0, bx1, by1 = box
+    d.rectangle([P(bx0, by0), P(bx1 - 1, by1 - 1)], outline=(0, 80, 255, 255), width=lw)
+    k = r * 0.08
+    d.line([P(cx - k, cy), P(cx + k, cy)], fill=(200, 0, 200, 255), width=lw)
+    d.line([P(cx, cy - k), P(cx, cy + k)], fill=(200, 0, 200, 255), width=lw)
+
+    # сусідні центри
+    for q, o in layout["circles"].items():
+        if q != queue and vx0 <= o["cx"] <= vx1 and vy0 <= o["cy"] <= vy1:
+            d.ellipse([P(o["cx"] - 4, o["cy"] - 4), P(o["cx"] + 4, o["cy"] + 4)], fill=(255, 0, 0, 255))
+
+    d.text((6, 6), f"queue={queue} {c['method']} c=({cx:.0f},{cy:.0f}) r={r:.0f} "
+                   f"box={bx1 - bx0}px layout={layout['method']}", fill=(0, 0, 0, 255))
+    return view.convert("RGB")
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+def normalize_queue(queue: str) -> str:
+    q = (queue or "").strip().replace(",", ".").replace(" ", "")
+    if q.isdigit() and len(q) == 2:
+        q = f"{q[0]}.{q[1]}"
+    if q not in QUEUE_POS:
+        raise HTTPException(status_code=400, detail=f"Unknown queue '{queue}', expected one of {QUEUES}")
+    return q
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     return {"ok": True}
 
 
-@app.get("/crop")
-def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
+@app.get("/layout")
+def layout_info(url: str = Query(...)):
     img = fetch_image(url)
-    w, h = img.size
+    return JSONResponse(get_layout(url, img))
 
-    gx1, gy1, gx2, gy2 = GRID_BOX
-    left = w * gx1
-    right = w * gx2
-    top = h * gy1
-    bottom = h * gy2
 
-    row, col = QUEUE_POS.get(queue, (1, 2))
-    cell_w = (right - left) / 3.0
-    cell_h = (bottom - top) / 4.0
-
-    # Не залазимо в сусідній ряд зверху і не тягнемо легенду знизу
-    top_over = 0.0 if row == 0 else cell_h * 0.02
-    bot_over = 0.0 if row == 3 else cell_h * 0.03
-
-    x1 = int(max(0, left + col * cell_w - cell_w * 0.04))
-    y1 = int(max(0, top + row * cell_h - top_over))
-    x2 = int(min(w, left + (col + 1) * cell_w + cell_w * 0.04))
-    y2 = int(min(h, top + (row + 1) * cell_h + bot_over))
-
-    cell = img.crop((x1, y1, x2, y2))
-    cropped = center_circle_crop(cell, pad_ratio=0.05)
+@app.get("/crop")
+def crop_schedule(
+    url: str = Query(...),
+    queue: str = Query("3.2"),
+    debug: int = Query(0),
+    pad: float = Query(DEFAULT_PAD, ge=0.0, le=0.3),
+    size: int = Query(0, ge=0, le=2048),
+    v: str = Query(""),  # CROP_VERSION з воркера — лише для обходу кешу
+):
+    q = normalize_queue(queue)
+    img = fetch_image(url)
+    layout = get_layout(url, img)
+    result = center_circle_crop(img, layout, q, pad_ratio=pad, debug=bool(debug))
 
     out = BytesIO()
-    cropped.save(out, format="JPEG", quality=95, optimize=True)
-    return Response(content=out.getvalue(), media_type="image/jpeg")
+    if debug:
+        result.save(out, format="PNG")
+        return Response(content=out.getvalue(), media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+    side = result.size[0]
+    target = size if size else min(MAX_OUT_SIDE, max(MIN_OUT_SIDE, side))
+    if target != side:
+        result = result.resize((target, target), Image.LANCZOS)
+
+    result.save(out, format="JPEG", quality=95, optimize=True, subsampling=0)
+    return Response(content=out.getvalue(), media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=300"})
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
