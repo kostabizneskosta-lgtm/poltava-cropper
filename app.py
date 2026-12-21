@@ -1,6 +1,7 @@
 from io import BytesIO
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import Response
+import numpy as np
 from PIL import Image
 import requests
 
@@ -12,6 +13,35 @@ QUEUE_POS = {
     "4.1": (2, 0), "4.2": (2, 1), "5.1": (2, 2),
     "5.2": (3, 0), "6.1": (3, 1), "6.2": (3, 2),
 }
+
+
+def find_circle_box(cell: Image.Image) -> tuple[int, int, int, int]:
+    """Знаходить центр діаграми в комірці та повертає рівний квадрат навколо неї."""
+    arr = np.asarray(cell.convert("RGB"), dtype=np.int16)
+    h, w, _ = arr.shape
+
+    # Кольорові сектори (зелений, рожевий, жовтий) мають вищу насиченість, ніж білий центр і фон
+    sat = arr.max(axis=2) - arr.min(axis=2)
+    mask = sat > 35
+
+    ys, xs = np.where(mask)
+    if len(xs) < 100:
+        return (0, 0, w, h)
+
+    # Відсікаємо викиди по персентилях, щоб сусіднє коло не тягнуло центр
+    x1, x2 = np.percentile(xs, [2, 98])
+    y1, y2 = np.percentile(ys, [2, 98])
+
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    radius = max((x2 - x1), (y2 - y1)) / 2.0 * 1.06
+
+    left = int(max(0, cx - radius))
+    right = int(min(w, cx + radius))
+    top = int(max(0, cy - radius))
+    bottom = int(min(h, cy + radius))
+    return (left, top, right, bottom)
+
 
 @app.get("/crop")
 def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
@@ -25,42 +55,26 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = Image.open(BytesIO(resp.content)).convert("RGB")
     w, h = img.size
 
-    # Зсунуті межі сітки 4x3 без нижньої легенди та білих країв
-    left = w * 0.02
-    right = w * 0.98
-    top = 0.0
-    bottom = h * 0.915
-
+    # Груба сітка 4x3 без нижньої легенди
+    grid_h = h * 0.915
     row, col = QUEUE_POS.get(queue, (1, 2))
-    cell_w = (right - left) / 3.0
-    cell_h = (bottom - top) / 4.0
 
-    # Зсув вліво/вгору + запас знизу, щоб увійшли 0/12, -1 не чіпляло і 19 не різалось
-    shift_x = -cell_w * 0.03
-    pad_x = cell_w * 0.02
-    pad_y_top = cell_h * 0.14 if row > 0 else 0.0
-    pad_y_bot = cell_h * 0.10
+    cell_w = w / 3.0
+    cell_h = grid_h / 4.0
 
-    x1 = int(max(0, left + col * cell_w + shift_x + pad_x))
-    y1 = int(max(0, top + row * cell_h - pad_y_top))
-    x2 = int(min(w, left + (col + 1) * cell_w + shift_x - pad_x))
-    y2 = int(min(h, top + (row + 1) * cell_h + pad_y_bot))
+    # Беремо комірку з невеликим запасом, щоб автоцентр мав простір
+    margin_x = cell_w * 0.08
+    margin_y = cell_h * 0.08
 
-    cropped = img.crop((x1, y1, x2, y2))
+    cell = img.crop((
+        int(max(0, col * cell_w - margin_x)),
+        int(max(0, row * cell_h - margin_y)),
+        int(min(w, (col + 1) * cell_w + margin_x)),
+        int(min(h, (row + 1) * cell_h + margin_y)),
+    ))
 
-    # Прибираємо суцільні білі поля з країв, якщо вони потрапили в кадр
-    gray = cropped.convert("L")
-    mask = gray.point(lambda p: 255 if p < 248 else 0)
-    bbox = mask.getbbox()
-    if bbox:
-        bx1, by1, bx2, by2 = bbox
-        margin = 8
-        cropped = cropped.crop((
-            max(0, bx1 - margin),
-            max(0, by1 - margin),
-            min(cropped.width, bx2 + margin),
-            min(cropped.height, by2 + margin),
-        ))
+    box = find_circle_box(cell)
+    cropped = cell.crop(box)
 
     out = BytesIO()
     cropped.save(out, format="JPEG", quality=95)
