@@ -10,7 +10,7 @@ Endpoints:
   1. Маска «чорнила» (не-білі або насичені пікселі) на зменшеній копії.
   2. Морфологічне закриття + пошук зв'язних компонент -> великі, майже квадратні
      за bbox компоненти = кола. Очікуємо 12 шт., розкладаємо 4 ряди x 3 колонки.
-     Якщо не вийшло — fallback на фіксовану сітку GRID_BOX (з пошуком кола в комірці).
+     Якщо не вийшло — fallback на фіксовану сітку FALLBACK_GRID_BOX (з пошуком кола в комірці).
   3. Межі: header_bottom (над верхнім рядом) і legend_top / max_y (під нижнім рядом,
      де легенда й таймкод «16:50 · №9»).
   4. Для цільового кола: «своя» зона = диск радіуса r*REACH ∩ комірка Вороного
@@ -47,7 +47,7 @@ ROWS, COLS = 4, 3
 QUEUE_POS = {q: (i // COLS, i % COLS) for i, q in enumerate(QUEUES)}
 
 # Fallback-сітка (частки ширини/висоти зображення): left, top, right, bottom
-GRID_BOX = (0.012, 0.000, 0.988, 0.920)
+FALLBACK_GRID_BOX = (0.012, 0.000, 0.988, 0.920)
 
 DETECT_MAX_SIDE = 520        # розмір копії для пошуку кіл
 INK_MIN = 226                # піксель «темний», якщо min(R,G,B) < INK_MIN
@@ -60,7 +60,8 @@ MAX_OUT_SIDE = 1280
 MAX_DOWNLOAD = 15 * 1024 * 1024
 
 ALLOWED_HOSTS = [h.strip().lower() for h in os.getenv(
-    "ALLOWED_HOSTS", "telesco.pe,t.me,telegram.org,telegram-cdn.org,cdn-telegram.org"
+    "ALLOWED_HOSTS",
+    "telesco.pe,cdn-telegram.org,telegram-cdn.org,telegram.org,telegram.me,t.me",
 ).split(",") if h.strip()]
 
 CACHE_TTL = 600
@@ -109,9 +110,12 @@ def _host_allowed(url: str) -> bool:
 
 def fetch_image(url: str) -> Image.Image:
     if not url.startswith(("https://", "http://")):
+        log("CROP_ERROR", f"invalid url={url[:120]}")
         raise HTTPException(status_code=400, detail="Invalid URL")
     if not _host_allowed(url):
-        raise HTTPException(status_code=400, detail="Host not allowed")
+        host = urlparse(url).hostname
+        log("CROP_ERROR", f"host not allowed host={host} allowed={','.join(ALLOWED_HOSTS)}")
+        raise HTTPException(status_code=400, detail=f"Host not allowed: {host}")
 
     cached = _cache_get(_img_cache, url)
     if cached is not None:
@@ -120,9 +124,11 @@ def fetch_image(url: str) -> Image.Image:
     try:
         resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
     except requests.RequestException as exc:
+        log("CROP_ERROR", f"fetch error url={url[:120]} err={exc}")
         raise HTTPException(status_code=502, detail=f"Fetch error: {exc}") from exc
 
     if resp.status_code != 200:
+        log("CROP_ERROR", f"upstream http={resp.status_code} url={url[:120]}")
         raise HTTPException(status_code=502, detail=f"Upstream HTTP {resp.status_code}")
     if len(resp.content) > MAX_DOWNLOAD:
         raise HTTPException(status_code=413, detail="Image too large")
@@ -275,7 +281,7 @@ def _arrange_grid(cands):
 
 def _fallback_grid(W, H, cands, scale):
     """Фіксована сітка + пошук найбільшого кола всередині кожної комірки."""
-    gx1, gy1, gx2, gy2 = GRID_BOX
+    gx1, gy1, gx2, gy2 = FALLBACK_GRID_BOX
     left, right = W * gx1, W * gx2
     top, bottom = H * gy1, H * gy2
     cw = (right - left) / COLS
@@ -665,9 +671,10 @@ def normalize_queue(queue: str) -> str:
     return q
 
 
+@app.api_route("/", methods=["GET", "HEAD"])
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
-    return {"ok": True}
+    return {"ok": True, "service": "poltava-cropper"}
 
 
 @app.get("/layout")
@@ -685,7 +692,9 @@ def crop_schedule(
     size: int = Query(0, ge=0, le=2048),
     v: str = Query(""),  # CROP_VERSION з воркера — лише для обходу кешу
 ):
+    t0 = time.time()
     q = normalize_queue(queue)
+    log("CROP_REQ", f"queue={q} debug={debug} v={v} url={url[:120]}")
     img = fetch_image(url)
     layout = get_layout(url, img)
     result = center_circle_crop(img, layout, q, pad_ratio=pad, debug=bool(debug))
@@ -702,6 +711,7 @@ def crop_schedule(
         result = result.resize((target, target), Image.LANCZOS)
 
     result.save(out, format="JPEG", quality=95, optimize=True, subsampling=0)
+    log("CROP_REQ", f"queue={q} done side={target} bytes={out.tell()} ms={int((time.time() - t0) * 1000)}")
     return Response(content=out.getvalue(), media_type="image/jpeg",
                     headers={"Cache-Control": "public, max-age=300"})
 
