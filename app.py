@@ -1,7 +1,7 @@
 from io import BytesIO
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import Response
-from PIL import Image
+from PIL import Image, ImageOps
 import requests
 
 app = FastAPI()
@@ -25,21 +25,34 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = Image.open(BytesIO(resp.content)).convert("RGB")
     w, h = img.size
 
-    # Відсікаємо нижню легенду з кольорами
-    grid_h = h * 0.91
-    row, col = QUEUE_POS.get(queue, (1, 2))
+    # Межі сітки 4x3 без білих полів і нижньої легенди (підлаштовується під стандартний колаж)
+    left = w * 0.045
+    right = w * 0.955
+    top = h * 0.015
+    bottom = h * 0.905
 
-    cell_w = w / 3.0
+    grid_w = right - left
+    grid_h = bottom - top
+
+    row, col = QUEUE_POS.get(queue, (1, 2))
+    cell_w = grid_w / 3.0
     cell_h = grid_h / 4.0
 
+    # Невеликий паддинг усередині комірки, щоб не чіпляти сусідні кола й цифри
+    pad_x = cell_w * 0.06
+    pad_y = cell_h * 0.05
+
     box = (
-        int(max(0, col * cell_w)),
-        int(max(0, row * cell_h)),
-        int(min(w, (col + 1) * cell_w)),
-        int(min(h, (row + 1) * cell_h)),
+        int(max(0, left + col * cell_w + pad_x)),
+        int(max(0, top + row * cell_h + pad_y)),
+        int(min(w, left + (col + 1) * cell_w - pad_x)),
+        int(min(h, top + (row + 1) * cell_h - pad_y)),
     )
 
     cropped = img.crop(box)
+    # Додаємо тонку білу рамку, щоб Telegram не різав краї при прев'ю
+    framed = ImageOps.expand(cropped, border=12, fill=(255, 255, 255))
+
     out = BytesIO()
-    cropped.save(out, format="JPEG", quality=92)
+    framed.save(out, format="JPEG", quality=94)
     return Response(content=out.getvalue(), media_type="image/jpeg")
