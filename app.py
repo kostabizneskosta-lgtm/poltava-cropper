@@ -25,36 +25,29 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = Image.open(BytesIO(resp.content)).convert("RGB")
     w, h = img.size
 
-    # Межі сітки 4x3 без білих полів і нижньої легенди
-    left = w * 0.045
-    right = w * 0.955
-    top = h * 0.010
-    bottom = h * 0.905
-
-    grid_w = right - left
-    grid_h = bottom - top
+    # Межі сітки 4x3 без нижньої легенди
+    left = w * 0.03
+    right = w * 0.97
+    top = 0.0
+    bottom = h * 0.915
 
     row, col = QUEUE_POS.get(queue, (1, 2))
-    cell_w = grid_w / 3.0
-    cell_h = grid_h / 4.0
+    cell_w = (right - left) / 3.0
+    cell_h = (bottom - top) / 4.0
 
-    # Злегка ширший вертикальний захват, щоб не різати 0 зверху й 19 знизу
-    pad_x = cell_w * 0.05
-    pad_y = cell_h * 0.02
+    pad_x = cell_w * 0.03
+    pad_y_top = cell_h * 0.08 if row > 0 else 0.0
+    pad_y_bot = cell_h * 0.04
 
     box = (
         int(max(0, left + col * cell_w + pad_x)),
-        int(max(0, top + row * cell_h + pad_y)),
+        int(max(0, top + row * cell_h - pad_y_top)),
         int(min(w, left + (col + 1) * cell_w - pad_x)),
-        int(min(h, top + (row + 1) * cell_h - pad_y)),
+        int(min(h, top + (row + 1) * cell_h + pad_y_bot)),
     )
 
     cropped = img.crop(box)
-    # Квадратне полотно без розтягування в Telegram
-    side = max(cropped.width, cropped.height)
-    canvas = Image.new("RGB", (side, side), (255, 255, 255))
-    canvas.paste(cropped, ((side - cropped.width) // 2, (side - cropped.height) // 2))
 
     out = BytesIO()
-    canvas.save(out, format="JPEG", quality=94)
+    cropped.save(out, format="JPEG", quality=95)
     return Response(content=out.getvalue(), media_type="image/jpeg")
