@@ -13,6 +13,14 @@ QUEUE_POS = {
     "5.2": (3, 0), "6.1": (3, 1), "6.2": (3, 2),
 }
 
+# Індивідуальні відступи по рядках: (pad_top, pad_bot) у частках висоти комірки
+ROW_PADS = {
+    0: (0.00, 0.07),
+    1: (0.07, 0.06),
+    2: (0.08, 0.06),
+    3: (0.08, 0.02),
+}
+
 
 @app.get("/crop")
 def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
@@ -26,7 +34,6 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = Image.open(BytesIO(resp.content)).convert("RGB")
     w, h = img.size
 
-    # Базова сітка 4x3 без нижньої легенди
     left = w * 0.015
     right = w * 0.985
     top = 0.0
@@ -36,15 +43,12 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     cell_w = (right - left) / 3.0
     cell_h = (bottom - top) / 4.0
 
-    shift_x = 0.0
-    pad_x = 0.0
-    pad_y_top = cell_h * 0.08 if row > 0 else 0.0
-    pad_y_bot = -cell_h * 0.14
+    pad_top, pad_bot = ROW_PADS.get(row, (0.07, 0.06))
 
-    x1 = int(max(0, left + col * cell_w + shift_x + pad_x))
-    y1 = int(max(0, top + row * cell_h + pad_y_top))
-    x2 = int(min(w, left + (col + 1) * cell_w + shift_x - pad_x))
-    y2 = int(min(h, top + (row + 1) * cell_h - pad_y_bot))
+    x1 = int(max(0, left + col * cell_w))
+    y1 = int(max(0, top + row * cell_h + cell_h * pad_top))
+    x2 = int(min(w, left + (col + 1) * cell_w))
+    y2 = int(min(h, top + (row + 1) * cell_h - cell_h * pad_bot))
 
     cropped = img.crop((x1, y1, x2, y2))
 
