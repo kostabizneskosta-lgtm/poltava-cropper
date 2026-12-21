@@ -13,7 +13,6 @@ QUEUE_POS = {
     "5.2": (3, 0), "6.1": (3, 1), "6.2": (3, 2),
 }
 
-# Індивідуальні відступи по рядках: (pad_top, pad_bot) у частках висоти комірки
 ROW_PADS = {
     0: (0.00, 0.10),
     1: (0.06, 0.08),
@@ -37,7 +36,7 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     left = w * 0.015
     right = w * 0.985
     top = 0.0
-  bottom = h * 0.955
+    bottom = h * 0.955
 
     row, col = QUEUE_POS.get(queue, (1, 2))
     cell_w = (right - left) / 3.0
