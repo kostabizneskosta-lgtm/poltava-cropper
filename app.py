@@ -37,7 +37,7 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     left = w * 0.015
     right = w * 0.985
     top = 0.0
-    bottom = h * 0.935
+  bottom = h * 0.955
 
     row, col = QUEUE_POS.get(queue, (1, 2))
     cell_w = (right - left) / 3.0
