@@ -13,19 +13,28 @@ QUEUE_POS = {
     "5.2": (3, 0), "6.1": (3, 1), "6.2": (3, 2),
 }
 
-# (pad_top, pad_bot) у частках висоти комірки для кожного рядка 4x3
-ROW_PADS = {
-    0: (0.00, 0.08),
-    1: (0.06, 0.05),
-    2: (0.07, 0.05),
-    3: (0.07, 0.01),
+# Точні межі блока кіл (без білих рамок і нижньої легенди)
+GRID_BOX = (0.012, 0.000, 0.988, 0.935)
+
+# (top_trim, bottom_trim) у частках висоти клітинки для кожного рядка
+ROW_TRIM = {
+    0: (0.00, 0.10),
+    1: (0.06, 0.08),
+    2: (0.07, 0.08),
+    3: (0.07, 0.09),
 }
 
-# Невеликий горизонтальний зсув (у частках ширини комірки), щоб цифри по краях не різало
-COL_SHIFTS = {
-    0: 0.00,
-    1: 0.00,
-    2: -0.01,
+# (left_shift, right_shift) у частках ширини клітинки
+COL_SHIFT = {
+    0: (0.00, 0.00),
+    1: (0.00, 0.00),
+    2: (-0.01, -0.01),
+}
+
+# Точкові піксельні поправки (dx1, dy1, dx2, dy2) для конкретної черги
+QUEUE_PX_OFFSET = {
+    "3.1": (0, 0, 0, -4),
+    "6.2": (0, 0, 0, -14),
 }
 
 
@@ -54,23 +63,29 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     img = fetch_image(url)
     w, h = img.size
 
-    # Робоча область сітки 4x3 без бокових рамок і нижньої легенди
-    left = w * 0.012
-    right = w * 0.988
-    top = 0.0
-    bottom = h * 0.955
+    gx1, gy1, gx2, gy2 = GRID_BOX
+    left = w * gx1
+    right = w * gx2
+    top = h * gy1
+    bottom = h * gy2
 
     row, col = QUEUE_POS.get(queue, (1, 2))
     cell_w = (right - left) / 3.0
     cell_h = (bottom - top) / 4.0
 
-    pad_top, pad_bot = ROW_PADS.get(row, (0.06, 0.05))
-    shift_x = cell_w * COL_SHIFTS.get(col, 0.0)
+    t_trim, b_trim = ROW_TRIM.get(row, (0.06, 0.08))
+    l_shift, r_shift = COL_SHIFT.get(col, (0.0, 0.0))
+    dx1, dy1, dx2, dy2 = QUEUE_PX_OFFSET.get(queue, (0, 0, 0, 0))
 
-    x1 = int(max(0, left + col * cell_w + shift_x))
-    y1 = int(max(0, top + row * cell_h + cell_h * pad_top))
-    x2 = int(min(w, left + (col + 1) * cell_w + shift_x))
-    y2 = int(min(h, top + (row + 1) * cell_h - cell_h * pad_bot))
+    x1 = int(round(left + col * cell_w + cell_w * l_shift + dx1))
+    y1 = int(round(top + row * cell_h + cell_h * t_trim + dy1))
+    x2 = int(round(left + (col + 1) * cell_w + cell_w * r_shift + dx2))
+    y2 = int(round(top + (row + 1) * cell_h - cell_h * b_trim + dy2))
+
+    x1 = max(0, min(w - 1, x1))
+    y1 = max(0, min(h - 1, y1))
+    x2 = max(x1 + 1, min(w, x2))
+    y2 = max(y1 + 1, min(h, y2))
 
     cropped = img.crop((x1, y1, x2, y2))
 
