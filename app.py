@@ -15,15 +15,14 @@ QUEUE_POS = {
 
 # Індивідуальні відступи по рядках: (pad_top, pad_bot) у частках висоти комірки
 ROW_PADS = {
-    0: (0.00, 0.08),
-    1: (0.08, 0.06),
-    2: (0.08, 0.06),
-    3: (0.08, 0.02),
+    0: (0.00, 0.14),
+    1: (0.08, 0.12),
+    2: (0.08, 0.12),
+    3: (0.08, 0.04),
 }
 
 
-def trim_white_edges(img: Image.Image, threshold: int = 246, pad: int = 4) -> Image.Image:
-    """Зрізає суцільні білі краї з боків і зверху/знизу, щоб Telegram не розмивав поля."""
+def trim_white_edges(img: Image.Image, threshold: int = 246, pad: int = 2) -> Image.Image:
     gray = img.convert("L")
     w, h = gray.size
     px = gray.load()
@@ -76,7 +75,7 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     cell_w = (right - left) / 3.0
     cell_h = (bottom - top) / 4.0
 
-    pad_top, pad_bot = ROW_PADS.get(row, (0.08, 0.06))
+    pad_top, pad_bot = ROW_PADS.get(row, (0.08, 0.12))
 
     x1 = int(max(0, left + col * cell_w))
     y1 = int(max(0, top + row * cell_h + cell_h * pad_top))
