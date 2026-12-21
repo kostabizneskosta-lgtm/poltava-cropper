@@ -36,16 +36,16 @@ def crop_schedule(url: str = Query(...), queue: str = Query("3.2")):
     cell_w = (right - left) / 3.0
     cell_h = (bottom - top) / 4.0
 
-    # Зсув під 3.2: трохи вліво, вище по верху і з запасом знизу
+    # Зсув під чергу: відрізаємо сусідній ряд зверху, трохи вліво й легкий запас знизу
     shift_x = -cell_w * 0.05
-    pad_x = cell_w * 0.03
-    pad_y_top = cell_h * 0.16 if row > 0 else 0.0
-    pad_y_bot = cell_h * 0.12
+    pad_x = cell_w * 0.04
+    pad_y_top = cell_h * 0.14 if row > 0 else 0.0
+    pad_y_bot = cell_h * 0.03
 
     x1 = int(max(0, left + col * cell_w + shift_x + pad_x))
-    y1 = int(max(0, top + row * cell_h - pad_y_top))
+    y1 = int(max(0, top + row * cell_h + pad_y_top))
     x2 = int(min(w, left + (col + 1) * cell_w + shift_x - pad_x))
-    y2 = int(min(h, top + (row + 1) * cell_h + pad_y_bot))
+    y2 = int(min(h, top + (row + 1) * cell_h - pad_y_bot))
 
     cropped = img.crop((x1, y1, x2, y2))
 
