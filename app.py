@@ -1,4 +1,4 @@
-=from io import BytesIO
+from io import BytesIO
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import Response
 from PIL import Image, ImageOps
