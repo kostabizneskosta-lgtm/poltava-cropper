@@ -5,6 +5,7 @@ Endpoints:
   GET/HEAD /health
   GET /crop?url=...&queue=3.2&debug=0&pad=0.06&size=0&v=<CROP_VERSION>
   GET /layout?url=...            — JSON з координатами знайдених кіл (для діагностики)
+  GET /hours?url=...             — 48 півгодинних станів по кожній черзі + вікна вимкнень
 
 Алгоритм:
   1. Маска «чорнила» (не-білі або насичені пікселі) на зменшеній копії.
@@ -697,6 +698,142 @@ def render_debug(img, layout, queue, box, win_origin, removed_mask, stats=None) 
 
 
 # ---------------------------------------------------------------------------
+# /hours: читання секторів (окремо від рендеру /crop)
+# ---------------------------------------------------------------------------
+#
+# Макет «Полтаваобленерго» (відкалібровано на пості 38170, 23.12.2026):
+#   • кожне коло — спіраль на 24 год у 2 оберти: 0:00 вгорі ближче до центру,
+#     за годинниковою стрілкою, 1 год = 30°, 23:00–24:00 — зовнішній «язичок» угорі;
+#   • радіус середини смуги = (SPIRAL_A + SPIRAL_S * θ/360°) * R, R — зовнішній радіус кола;
+#   • кольори: зелений — світло є, рожевий — світла немає, жовтий — перемикання (до 30 хв),
+#     штриховка — зміни (суміш кольорів; рожевий має пріоритет).
+# Перевірка на 38170: суми слотів збіглися з підсумками на картці для 11 з 12 черг.
+
+SPIRAL_A = 0.56
+SPIRAL_S = 0.20
+SPIRAL_HW = 0.04          # півширина смуги вибірки, у R
+SLOT_P_MIN = 0.35         # частка рожевого, з якої слот = «немає світла»
+SLOT_Y_MIN = 0.35         # частка жовтого, з якої слот = «перемикання»
+
+
+def _hour_classes(arr: np.ndarray) -> np.ndarray:
+    """Клас кожного пікселя: 0 — інше, 1 — зелений, 2 — рожевий, 3 — жовтий."""
+    a = arr.astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    mx = a.max(axis=2)
+    mn = a.min(axis=2)
+    neutral = (mn > 225) | ((mx - mn) < 35)
+    green = ~neutral & (g > r + 15) & (g > b + 15)
+    yellow = ~neutral & ~green & (r > 180) & (g > 170) & (b < 150) & (np.abs(r - g) < 45)
+    pink = ~neutral & ~green & ~yellow & (r > g + 25) & (b >= g - 10)
+    out = np.zeros(r.shape, dtype=np.uint8)
+    out[green] = 1
+    out[pink] = 2
+    out[yellow] = 3
+    return out
+
+
+def _refine_circle(cls: np.ndarray, cx: float, cy: float, r: float):
+    """Центр і R за лівим/правим/нижнім краєм (верхній «язичок» 23:00 зсуває bbox)."""
+    H, W = cls.shape
+    col = cls > 0
+    y0, y1 = max(0, int(cy - 0.3 * r)), min(H, int(cy + 0.3 * r) + 1)
+    x0, x1 = max(0, int(cx - 1.12 * r)), min(W, int(cx + 1.12 * r) + 1)
+    band = col[y0:y1, x0:x1]
+    xs = np.nonzero(band.any(axis=0))[0]
+    bx0, bx1 = max(0, int(cx - 0.3 * r)), min(W, int(cx + 0.3 * r) + 1)
+    by1 = min(H, int(cy + 1.12 * r) + 1)
+    vband = col[int(cy):by1, bx0:bx1]
+    ys = np.nonzero(vband.any(axis=1))[0]
+    if len(xs) < 2 or len(ys) < 1:
+        return cx, cy, r
+    left, right = x0 + xs[0], x0 + xs[-1]
+    bottom = int(cy) + ys[-1]
+    R = (right - left + 1) / 2.0
+    if not (0.8 * r <= R <= 1.25 * r):
+        return cx, cy, r
+    return (left + right) / 2.0, bottom + 0.5 - R, R
+
+
+def _read_slots(cls: np.ndarray, cx: float, cy: float, R: float):
+    H, W = cls.shape
+    fs = np.arange(0.15, 0.851, 0.1)
+    drs = np.arange(-SPIRAL_HW, SPIRAL_HW + 1e-9, 0.02)
+    slots, conf = [], []
+    for k in range(48):
+        th = (k + fs) * 15.0                                  # градуси від 0:00
+        rc = (SPIRAL_A + SPIRAL_S * th / 360.0) * R
+        rr = rc[:, None] + drs[None, :] * R
+        t = np.radians(th)[:, None]
+        x = np.rint(cx + rr * np.sin(t)).astype(int).ravel()
+        y = np.rint(cy - rr * np.cos(t)).astype(int).ravel()
+        ok = (x >= 0) & (y >= 0) & (x < W) & (y < H)
+        v = cls[y[ok], x[ok]]
+        n_g, n_p, n_y = int((v == 1).sum()), int((v == 2).sum()), int((v == 3).sum())
+        tot = n_g + n_p + n_y
+        if tot == 0:
+            slots.append("?")
+            conf.append(0.0)
+            continue
+        fp, fy = n_p / tot, n_y / tot
+        st = "p" if fp >= SLOT_P_MIN else "y" if fy >= SLOT_Y_MIN else "g"
+        slots.append(st)
+        conf.append(round(max(fp, fy, n_g / tot) if st != "g" else n_g / tot, 2))
+    return "".join(slots), conf
+
+
+def _hhmm(slot: int) -> str:
+    return f"{slot // 2:02d}:{(slot % 2) * 30:02d}"
+
+
+def _windows(slots: str):
+    """
+    Вікна без світла. start — початок першого не-зеленого слоту перед рожевими
+    (жовте «перемикання» перед вимкненням теж рахуємо), end — кінець останнього рожевого
+    (жовте після нього = світло може повернутись упродовж цих 30 хв).
+    """
+    out = []
+    i = 0
+    while i < 48:
+        if slots[i] != "p":
+            i += 1
+            continue
+        j = i
+        while j < 48 and slots[j] == "p":
+            j += 1
+        start = i - 1 if i > 0 and slots[i - 1] == "y" else i
+        out.append({
+            "start": _hhmm(start), "end": "24:00" if j == 48 else _hhmm(j),
+            "start_slot": start, "end_slot": j,
+            "lead_switch": start != i, "tail_switch": j < 48 and slots[j] == "y",
+        })
+        i = j
+    return out
+
+
+def read_hours(img: Image.Image, layout: dict) -> dict:
+    arr = np.asarray(img)
+    cls = _hour_classes(arr)
+    queues = {}
+    unknown_total = 0
+    for q in QUEUES:
+        c = layout["circles"][q]
+        cx, cy, R = _refine_circle(cls, c["cx"], c["cy"], c["r"])
+        slots, conf = _read_slots(cls, cx, cy, R)
+        unknown_total += slots.count("?")
+        queues[q] = {
+            "slots": slots,
+            "off_h": slots.count("p") / 2, "switch_h": slots.count("y") / 2, "on_h": slots.count("g") / 2,
+            "windows": _windows(slots),
+            "low_conf_slots": [_hhmm(k) for k, v in enumerate(conf) if 0 < v < 0.6],
+            "center": [round(cx, 1), round(cy, 1)], "R": round(R, 1),
+        }
+    ok = unknown_total == 0
+    return {"ok": ok, "unknown_slots": unknown_total, "slot_minutes": 30, "queues": queues,
+            "model": {"spiral_a": SPIRAL_A, "spiral_s": SPIRAL_S}}
+
+
+# ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 
@@ -734,6 +871,24 @@ def layout_info(url: str = Query(...)):
     return JSONResponse({**summary, "attempts": lay["attempts"], "circles": lay["circles"],
                          "legend_top": lay["legend_top"], "header_bottom": lay["header_bottom"]},
                         headers=NO_STORE)
+
+
+@app.get("/hours")
+def hours_info(url: str = Query(...), v: str = Query(""), h: str = Query("")):
+    t0 = time.time()
+    img = fetch_image(url)
+    layout = get_layout(url, img)
+    if not layout["ok"]:
+        log("CROP_ERROR", f"hours layout_mismatch reason={layout['fallback_reason']}")
+        raise HTTPException(status_code=422, detail={
+            "error": "layout_mismatch", "method": layout["method"],
+            "found_circles": layout["found_circles"], "reason": layout["fallback_reason"],
+        }, headers={"X-Layout-Method": layout["method"]})
+    res = read_hours(img, layout)
+    log("CROP_HOURS", f"ok={res['ok']} unknown={res['unknown_slots']} ms={int((time.time() - t0) * 1000)} "
+                      + " ".join(f"{q}:-{d['off_h']}/{d['switch_h']}" for q, d in res["queues"].items()))
+    return JSONResponse({**res, "layout_method": layout["method"]},
+                        headers={"Cache-Control": "public, max-age=300", "X-Layout-Method": layout["method"]})
 
 
 @app.get("/crop")
