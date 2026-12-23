@@ -52,7 +52,9 @@ FALLBACK_GRID_BOX = (0.012, 0.000, 0.988, 0.920)
 DETECT_MAX_SIDE = 520        # розмір копії для пошуку кіл
 INK_MIN = 226                # піксель «темний», якщо min(R,G,B) < INK_MIN
 INK_SAT = 32                 # або якщо max-min > INK_SAT (кольорові світлі сектори)
-REACH = 1.30                 # максимальний радіус «своєї» зони, у радіусах кола
+REACH = 1.30                 # базовий радіус «своєї» зони, у радіусах кола (адаптується до сусідів)
+REACH_MIN, REACH_MAX = 1.12, 1.45
+MIN_RING_FILL = 0.25         # мінімальна частка «чорнила» в диску кола; менше — «порожнє коло»
 CORE = 1.03                  # диск кільця, який копіюється без жодної фільтрації
 DEFAULT_PAD = 0.06           # запас навколо вмісту, у радіусах кола
 MIN_OUT_SIDE = 720           # якщо size=0: дрібніші результати підтягуємо до цього
@@ -251,32 +253,33 @@ def _robust_circle(comp) -> tuple:
 
 
 def _arrange_grid(cands):
-    """12 кандидатів -> {queue: cand} або None, якщо не схоже на сітку 4x3."""
-    if len(cands) != ROWS * COLS:
-        return None
+    """12 кандидатів -> ({queue: cand}, None) або (None, причина), якщо не схоже на сітку 4x3."""
+    n = ROWS * COLS
+    if len(cands) != n:
+        return None, f"found {len(cands)} circles, need {n}"
     r_mean = float(np.mean([c["r"] for c in cands]))
     by_y = sorted(cands, key=lambda c: c["cy"])
     rows = [sorted(by_y[i * COLS:(i + 1) * COLS], key=lambda c: c["cx"]) for i in range(ROWS)]
 
     row_means = []
-    for row in rows:
+    for ri, row in enumerate(rows):
         ys = [c["cy"] for c in row]
         if max(ys) - min(ys) > 0.6 * r_mean:
-            return None
+            return None, f"row {ri + 1} not aligned (dy={max(ys) - min(ys):.0f}px)"
         row_means.append(sum(ys) / len(ys))
-    for a, b in zip(row_means, row_means[1:]):
+    for ri, (a, b) in enumerate(zip(row_means, row_means[1:])):
         if b - a < 1.2 * r_mean:
-            return None
+            return None, f"rows {ri + 1}-{ri + 2} too close ({b - a:.0f}px)"
     for col in range(COLS):
         xs = [rows[r][col]["cx"] for r in range(ROWS)]
         if max(xs) - min(xs) > 0.6 * r_mean:
-            return None
+            return None, f"column {col + 1} not aligned (dx={max(xs) - min(xs):.0f}px)"
 
     out = {}
     for ri, row in enumerate(rows):
         for ci, c in enumerate(row):
             out[QUEUES[ri * COLS + ci]] = c
-    return out
+    return out, None
 
 
 def _fallback_grid(W, H, cands, scale):
@@ -384,24 +387,36 @@ def detect_layout(img: Image.Image) -> dict:
     cands = []
     cands0 = []
     extra_used = 0
+    attempts = []
     for extra in (0, 5, 9, 13, 17):
         mask = erode(closed, extra) if extra else closed
         cands = _circle_candidates(mask, sw, sh, scale, grow=(extra // 2))
         if extra == 0:
             cands0 = cands
         picked = _pick_twelve(cands)
-        circles = _arrange_grid(picked)
+        circles, reason = _arrange_grid(picked)
+        attempts.append({"erosion": extra, "candidates": len(cands), "picked": len(picked), "reason": reason})
         if circles is not None:
             extra_used = extra
             break
 
     method = "detected" if extra_used == 0 else f"detected_e{extra_used}"
+    fallback_reason = None
     if circles is None:
         method = "fallback"
+        fallback_reason = attempts[0]["reason"]
         cands = cands0
         circles = _fallback_grid(W, H, cands, scale)
     else:
         circles = {q: dict(c, method=method) for q, c in circles.items()}
+
+    # Адаптивний радіус «своєї» зони: не далі, ніж кільце найближчого сусіда
+    for q, c in circles.items():
+        gap_k = min(
+            (math.hypot(o["cx"] - c["cx"], o["cy"] - c["cy"]) - o["r"] * CORE) / c["r"]
+            for oq, o in circles.items() if oq != q
+        )
+        c["reach_k"] = float(min(REACH_MAX, max(REACH_MIN, gap_k - 0.03)))
 
     # Межі зверху (заголовок) і знизу (легенда / таймкод)
     r_mean = float(np.mean([c["r"] for c in circles.values()]))
@@ -427,17 +442,32 @@ def detect_layout(img: Image.Image) -> dict:
     legend_top = H if legend_s >= sh else max(ring_bottom + 1, (legend_s + half_gap) / scale)
     header_bottom = 0.0 if header_s < 0 else min(ring_top - 1, (header_s + 1 - half_gap) / scale)
 
+    ok = method.startswith("detected")
+    found = sum(1 for c in circles.values() if c.get("method") != "geom")
     layout = {
+        "ok": ok,
         "size": [W, H],
         "method": method,
         "candidates": len(cands),
+        "found_circles": ROWS * COLS if ok else found,
+        "fallback_reason": fallback_reason,
+        "attempts": attempts,
         "r_mean": round(r_mean, 1),
         "legend_top": float(legend_top),
         "header_bottom": float(max(0.0, header_bottom)),
-        "circles": {q: {"cx": float(c["cx"]), "cy": float(c["cy"]), "r": float(c["r"]),
+        "legend": {
+            "found": legend_s < sh,
+            "top_px": round(float(legend_top), 1),
+            "gap_min_px": round(gap_min / scale, 1),
+            "ring_bottom_px": round(float(ring_bottom), 1),
+        },
+        "header": {"found": header_s >= 0, "bottom_px": round(float(max(0.0, header_bottom)), 1)},
+        "circles": {q: {"cx": round(float(c["cx"]), 1), "cy": round(float(c["cy"]), 1),
+                        "r": round(float(c["r"]), 1), "reach_k": round(c["reach_k"], 3),
                         "method": c.get("method", method)} for q, c in circles.items()},
     }
-    log("CROP_LAYOUT", f"img={W}x{H} method={method} cands={len(cands)} r_mean={r_mean:.1f} "
+    log("CROP_LAYOUT", f"img={W}x{H} method={method} ok={ok} found={layout['found_circles']} "
+                       f"cands={len(cands)} r_mean={r_mean:.1f} reason={fallback_reason} "
                        f"header_bottom={layout['header_bottom']:.0f} legend_top={legend_top:.0f}")
     return layout
 
@@ -461,7 +491,7 @@ def center_circle_crop(img: Image.Image, layout: dict, queue: str,
     c = layout["circles"][queue]
     cx, cy, r = c["cx"], c["cy"], c["r"]
     row, col = QUEUE_POS[queue]
-    reach = r * REACH
+    reach = r * float(c.get("reach_k", REACH))
     max_y = layout["legend_top"]
     min_y = layout["header_bottom"]
 
@@ -587,19 +617,24 @@ def center_circle_crop(img: Image.Image, layout: dict, queue: str,
     if sx1 > sx0 and sy1 > sy0:
         canvas[sy0 - oy:sy1 - oy, sx0 - ox:sx1 - ox] = clean[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
 
-    log("CROP_DEBUG", f"queue={queue} max_y={max_y:.0f} min_y={min_y:.0f} r={r:.1f} "
+    core_px = int(core.sum())
+    ring_fill = float((ink & core).sum()) / core_px if core_px else 0.0
+    stats = {"ring_fill": round(ring_fill, 3), "box": [ox, oy, ox + side, oy + side], "side": side,
+             "reach_k": round(reach / r, 3)}
+
+    log("CROP_DEBUG", f"queue={queue} ring_fill={ring_fill:.2f} reach_k={reach / r:.2f} max_y={max_y:.0f} min_y={min_y:.0f} r={r:.1f} "
                       f"half={half:.1f} box=({ox},{oy},{ox + side},{oy + side}) side={side} "
                       f"kept={len(keep_ids)} dropped={dropped} foreign={foreign} label_k={label_k:.3f} "
                       f"dropped_px={dropped_px * f * f}")
 
     if debug:
         return render_debug(img, layout, queue, (ox, oy, ox + side, oy + side),
-                            (x0, y0), own_ink & ~keep)
+                            (x0, y0), own_ink & ~keep, stats), stats
 
-    return Image.fromarray(canvas, mode="RGB")
+    return Image.fromarray(canvas, mode="RGB"), stats
 
 
-def render_debug(img, layout, queue, box, win_origin, removed_mask) -> Image.Image:
+def render_debug(img, layout, queue, box, win_origin, removed_mask, stats=None) -> Image.Image:
     c = layout["circles"][queue]
     cx, cy, r = c["cx"], c["cy"], c["r"]
     W, H = img.size
@@ -636,7 +671,7 @@ def render_debug(img, layout, queue, box, win_origin, removed_mask) -> Image.Ima
 
     # радіус кільця — зелений, межа зони REACH — сірий
     d.ellipse([P(cx - r, cy - r), P(cx + r, cy + r)], outline=(0, 170, 0, 255), width=lw)
-    rr = r * REACH
+    rr = r * float(c.get("reach_k", REACH))
     d.ellipse([P(cx - rr, cy - rr), P(cx + rr, cy + rr)], outline=(140, 140, 140, 255), width=1)
     d.line([P(cx, cy), P(cx + r, cy)], fill=(0, 170, 0, 255), width=lw)
     d.text(P(cx + r * 0.3, cy + 4), f"r={r:.0f}", fill=(0, 120, 0, 255))
@@ -655,6 +690,9 @@ def render_debug(img, layout, queue, box, win_origin, removed_mask) -> Image.Ima
 
     d.text((6, 6), f"queue={queue} {c['method']} c=({cx:.0f},{cy:.0f}) r={r:.0f} "
                    f"box={bx1 - bx0}px layout={layout['method']}", fill=(0, 0, 0, 255))
+    fill = (stats or {}).get("ring_fill")
+    d.text((6, 20), f"found={layout.get('found_circles')} fill={fill} reach_k={c.get('reach_k')} "
+                    f"reason={layout.get('fallback_reason')}", fill=(200, 0, 0, 255) if not layout.get("ok") else (0, 0, 0, 255))
     return view.convert("RGB")
 
 
@@ -677,10 +715,25 @@ def health():
     return {"ok": True, "service": "poltava-cropper"}
 
 
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+@app.exception_handler(HTTPException)
+def http_error(request, exc: HTTPException):
+    # помилки ніколи не кешуються (ні Cloudflare перед Render, ні воркером)
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                        headers={**NO_STORE, **(exc.headers or {})})
+
+
 @app.get("/layout")
 def layout_info(url: str = Query(...)):
     img = fetch_image(url)
-    return JSONResponse(get_layout(url, img))
+    lay = get_layout(url, img)
+    summary = {k: lay[k] for k in ("ok", "method", "found_circles", "fallback_reason", "legend", "header",
+                                   "r_mean", "candidates", "size")}
+    return JSONResponse({**summary, "attempts": lay["attempts"], "circles": lay["circles"],
+                         "legend_top": lay["legend_top"], "header_bottom": lay["header_bottom"]},
+                        headers=NO_STORE)
 
 
 @app.get("/crop")
@@ -691,19 +744,38 @@ def crop_schedule(
     pad: float = Query(DEFAULT_PAD, ge=0.0, le=0.3),
     size: int = Query(0, ge=0, le=2048),
     v: str = Query(""),  # CROP_VERSION з воркера — лише для обходу кешу
+    h: str = Query(""),  # хеш картинки з воркера — нова картинка = нова адреса
+    allow_fallback: int = Query(0),
 ):
     t0 = time.time()
     q = normalize_queue(queue)
     log("CROP_REQ", f"queue={q} debug={debug} v={v} url={url[:120]}")
     img = fetch_image(url)
     layout = get_layout(url, img)
-    result = center_circle_crop(img, layout, q, pad_ratio=pad, debug=bool(debug))
+
+    # Макет не впізнано — явна помилка замість випадкових шматків («3 at 16:0»)
+    if not layout["ok"] and not debug and not allow_fallback:
+        log("CROP_ERROR", f"layout_mismatch queue={q} reason={layout['fallback_reason']}")
+        raise HTTPException(status_code=422, detail={
+            "error": "layout_mismatch", "queue": q, "method": layout["method"],
+            "found_circles": layout["found_circles"], "reason": layout["fallback_reason"],
+        }, headers={"X-Layout-Method": layout["method"]})
+
+    result, stats = center_circle_crop(img, layout, q, pad_ratio=pad, debug=bool(debug))
+    meta = {"X-Layout-Method": layout["method"], "X-Ring-Fill": str(stats["ring_fill"]),
+            "X-Crop-Box": ",".join(str(v) for v in stats["box"])}
 
     out = BytesIO()
     if debug:
         result.save(out, format="PNG")
-        return Response(content=out.getvalue(), media_type="image/png",
-                        headers={"Cache-Control": "no-store"})
+        return Response(content=out.getvalue(), media_type="image/png", headers={**NO_STORE, **meta})
+
+    if stats["ring_fill"] < MIN_RING_FILL and not allow_fallback:
+        log("CROP_ERROR", f"empty_circle queue={q} fill={stats['ring_fill']}")
+        raise HTTPException(status_code=422, detail={
+            "error": "empty_circle", "queue": q, "ring_fill": stats["ring_fill"],
+            "reason": f"ring fill {stats['ring_fill']} < {MIN_RING_FILL}",
+        }, headers={"X-Layout-Method": layout["method"]})
 
     side = result.size[0]
     target = size if size else min(MAX_OUT_SIDE, max(MIN_OUT_SIDE, side))
@@ -713,7 +785,7 @@ def crop_schedule(
     result.save(out, format="JPEG", quality=95, optimize=True, subsampling=0)
     log("CROP_REQ", f"queue={q} done side={target} bytes={out.tell()} ms={int((time.time() - t0) * 1000)}")
     return Response(content=out.getvalue(), media_type="image/jpeg",
-                    headers={"Cache-Control": "public, max-age=300"})
+                    headers={"Cache-Control": "public, max-age=300", **meta})
 
 
 if __name__ == "__main__":
