@@ -6,6 +6,7 @@ Endpoints:
   GET /crop?url=...&queue=3.2&debug=0&pad=0.06&size=0&v=<CROP_VERSION>
   GET /layout?url=...            — JSON з координатами знайдених кіл (для діагностики)
   GET /hours?url=...             — 48 півгодинних станів по кожній черзі + вікна вимкнень
+  POST /render                   — власне чисте коло графіка з 48 слотів (JSON: queue, schedule_day, slots)
 
 Алгоритм:
   1. Маска «чорнила» (не-білі або насичені пікселі) на зменшеній копії.
@@ -26,13 +27,15 @@ import threading
 import time
 from collections import OrderedDict
 from io import BytesIO
+from pathlib import Path
+from typing import List, Optional, Union
 from urllib.parse import urlparse
 
 import numpy as np
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 app = FastAPI(title="poltava-cropper")
 
@@ -834,6 +837,140 @@ def read_hours(img: Image.Image, layout: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# /render: власне чисте 24-годинне коло (окремо від /crop і /hours)
+# ---------------------------------------------------------------------------
+
+RENDER_VERSION = "2026-12-24.1"
+FONT_DIR = Path(__file__).resolve().parent / "fonts"
+_font_cache: dict = {}
+
+PALETTE = {
+    "g": (16, 185, 129),     # смарагдовий — світло є
+    "p": (239, 83, 80),      # кораловий — світла немає
+    "y": (245, 180, 0),      # жовтий — можливе перемикання
+    "?": (209, 213, 219),    # невідомо
+}
+INK = (17, 24, 39)
+MUTED = (107, 114, 128)
+LIGHT = (156, 163, 175)
+
+
+def _font(size: int, bold: bool = False):
+    key = (size, bold)
+    if key in _font_cache:
+        return _font_cache[key]
+    names = ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] if bold else ["DejaVuSans.ttf"]
+    dirs = [FONT_DIR, Path("/usr/share/fonts/truetype/dejavu"), Path("/usr/share/fonts/dejavu")]
+    font = None
+    for d in dirs:
+        for n in names:
+            f = d / n
+            if f.exists():
+                font = ImageFont.truetype(str(f), size)
+                break
+        if font:
+            break
+    if font is None:
+        log("RENDER", f"WARNING: DejaVu font not found in {FONT_DIR}, using Pillow default (no Cyrillic)")
+        font = ImageFont.load_default(size)
+    _font_cache[key] = font
+    return font
+
+
+def normalize_slots(slots: Union[str, List[str]]) -> str:
+    """48 значень: рядок 'gpy?' як у /hours або список on/off/maybe/switch."""
+    mapping = {
+        "g": "g", "on": "g", "1": "g", "light": "g",
+        "p": "p", "off": "p", "0": "p", "none": "p",
+        "y": "y", "maybe": "y", "switch": "y",
+        "?": "?", "unknown": "?",
+    }
+    items = list(slots) if isinstance(slots, str) else [str(x).strip().lower() for x in slots]
+    if len(items) != 48:
+        raise HTTPException(status_code=400, detail=f"slots must have 48 values, got {len(items)}")
+    out = []
+    for x in items:
+        v = mapping.get(str(x).strip().lower())
+        if v is None:
+            raise HTTPException(status_code=400, detail=f"bad slot value '{x}' (use on/off/maybe/switch or g/p/y)")
+        out.append(v)
+    return "".join(out)
+
+
+def _fmt_h(x: float) -> str:
+    return (f"{x:.1f}".rstrip("0").rstrip(".")).replace(".", ",")
+
+
+def render_schedule(queue: str, schedule_day: str, slots: str, year: Optional[int] = None,
+                    size: int = 1024) -> Image.Image:
+    SS = 2                                   # суперсемплінг для антиаліасингу
+    W = H = size * SS
+    k = W / 1024.0                           # усі розміри задані для 1024 px
+    img = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    cx, cy = W / 2, 455 * k
+
+    rings = [  # (перший слот, внутрішній радіус, зовнішній радіус)
+        (0, 228 * k, 304 * k),               # 00:00–11:30
+        (24, 314 * k, 392 * k),              # 12:00–23:30
+    ]
+    for first, r0, r1 in rings:
+        # Pillow малює товщину arc всередину від контуру: контур = зовнішній радіус
+        width = int(round(r1 - r0))
+        box = [cx - r1, cy - r1, cx + r1, cy + r1]
+        for i in range(24):
+            st = slots[first + i]
+            a0 = -90 + i * 15
+            d.arc(box, start=a0, end=a0 + 15.2, fill=PALETTE[st], width=width)
+        # білі розділювачі: години — товсті, півгодини — тонкі
+        for i in range(24):
+            ang = math.radians(i * 15)
+            w_line = max(1, int((4 if i % 2 == 0 else 1.6) * k))
+            x0, y0 = cx + (r0 - 1) * math.sin(ang), cy - (r0 - 1) * math.cos(ang)
+            x1, y1 = cx + (r1 + 1) * math.sin(ang), cy - (r1 + 1) * math.cos(ang)
+            d.line([(x0, y0), (x1, y1)], fill=(255, 255, 255), width=w_line)
+
+    # підписи годин: 0–11 всередині внутрішнього кільця, 12–23 зовні зовнішнього
+    f_lab = _font(int(24 * k), bold=True)
+    for h in range(24):
+        ang = math.radians((h % 12) * 30)
+        rl = (207 if h < 12 else 423) * k
+        d.text((cx + rl * math.sin(ang), cy - rl * math.cos(ang)), str(h), font=f_lab,
+               fill=(55, 65, 81), anchor="mm")
+
+    # центр
+    on_h, off_h, sw_h = slots.count("g") / 2, slots.count("p") / 2, slots.count("y") / 2
+    yr = year or time.gmtime().tm_year
+    d.text((cx, cy - 78 * k), f"Черга {queue}", font=_font(int(50 * k), True), fill=INK, anchor="mm")
+    d.text((cx, cy - 26 * k), f"{schedule_day}.{yr}", font=_font(int(30 * k)), fill=MUTED, anchor="mm")
+    d.text((cx, cy + 22 * k), f"+{_fmt_h(on_h)} год зі світлом", font=_font(int(25 * k), True),
+           fill=PALETTE["g"], anchor="mm")
+    d.text((cx, cy + 58 * k), f"−{_fmt_h(off_h)} год без світла", font=_font(int(25 * k), True),
+           fill=PALETTE["p"], anchor="mm")
+    if sw_h:
+        d.text((cx, cy + 92 * k), f"~{_fmt_h(sw_h)} год перемикання", font=_font(int(20 * k)),
+               fill=(180, 130, 0), anchor="mm")
+
+    # легенда
+    f_leg = _font(int(24 * k))
+    items = [("g", "світло є"), ("p", "світла немає"), ("y", "можливе перемикання")]
+    sw = 26 * k
+    gap = 34 * k
+    widths = [sw + 10 * k + d.textlength(t, font=f_leg) for _, t in items]
+    total = sum(widths) + gap * (len(items) - 1)
+    x = (W - total) / 2
+    ly = 912 * k
+    for (key, txt), wdt in zip(items, widths):
+        d.rounded_rectangle([x, ly - sw / 2, x + sw, ly + sw / 2], radius=6 * k, fill=PALETTE[key])
+        d.text((x + sw + 10 * k, ly), txt, font=f_leg, fill=(55, 65, 81), anchor="lm")
+        x += wdt + gap
+    d.text((W / 2, 975 * k), "Джерело даних: @poltava_tvoya · АТ «Полтаваобленерго»",
+           font=_font(int(20 * k)), fill=LIGHT, anchor="mm")
+
+    return img.resize((size, size), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 
@@ -871,6 +1008,29 @@ def layout_info(url: str = Query(...)):
     return JSONResponse({**summary, "attempts": lay["attempts"], "circles": lay["circles"],
                          "legend_top": lay["legend_top"], "header_bottom": lay["header_bottom"]},
                         headers=NO_STORE)
+
+
+@app.post("/render")
+def render_endpoint(payload: dict = Body(...)):
+    t0 = time.time()
+    q = normalize_queue(str(payload.get("queue", "")))
+    day = str(payload.get("schedule_day", "")).strip()
+    if not (len(day) == 5 and day[2] == "." and day.replace(".", "").isdigit()):
+        raise HTTPException(status_code=400, detail="schedule_day must be 'DD.MM'")
+    slots = normalize_slots(payload.get("slots", ""))
+    year = payload.get("year")
+    try:
+        year = int(year) if year else None
+    except (TypeError, ValueError):
+        year = None
+    size = int(payload.get("size") or 1024)
+    size = max(512, min(2048, size))
+    img = render_schedule(q, day, slots, year=year, size=size)
+    out = BytesIO()
+    img.save(out, format="PNG")
+    log("RENDER", f"queue={q} day={day} size={size} bytes={out.tell()} ms={int((time.time() - t0) * 1000)}")
+    return Response(content=out.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-store", "X-Render-Version": RENDER_VERSION})
 
 
 @app.get("/hours")
